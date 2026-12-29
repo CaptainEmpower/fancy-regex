@@ -19,6 +19,7 @@ with the exception that 0.x versions can break between minor versions.
 - If a lookbehind consists of an Alt containing only easy expressions and at least 4 branches (and no capture groups), compile it as a variable lookbehind (if the feature is enabled) instead of trying every branch as its own const-size lookbehind. One reverse-DFA delegate over the whole alternation is much cheaper per attempt, and grants a perf boost.
 ### Fixed
 - A case-insensitive backreference in non-Unicode mode failed on any text that was not entirely ASCII, even where only its ASCII letters differed in case (`éS` against `és`). It now folds the ASCII letters and compares everything else exactly.
+- `\w+\.?\w+` matched a single character, and `(?:a+b?a*)+` matched `abb`: the optimizer rewrote repeats around an optional middle into forms that match more. It now rewrites them only where the result is the same, and tries a lazy middle last as written.
 
 ## [0.19.2] - 2026-09-13
 ### Added

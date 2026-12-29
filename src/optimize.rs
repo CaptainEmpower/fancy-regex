@@ -210,6 +210,12 @@ fn rewrite_concat_repeat_windows(children: &mut Vec<Expr>) {
     }
 }
 
+/// Whether `left middle right` is `X* M? X*` or `X+ M? X*`, `M?` being any
+/// repeat of `M` that may match nothing, which is `X* (?:M X*)?`.
+///
+/// Not where `right` has to match, as in `X+ M? X+`: without the `M` that needs
+/// an `X` more than `left` alone does, and no choice of an optional prefix or
+/// suffix asks for it.
 fn check_concat_repeat_triplet(left: &Expr, middle: &Expr, right: &Expr) -> bool {
     let Expr::Repeat {
         child: left_inner,
@@ -240,12 +246,13 @@ fn check_concat_repeat_triplet(left: &Expr, middle: &Expr, right: &Expr) -> bool
 
     is_unbounded_simple_repeat(*left_lo, *left_hi, *left_greedy)
         && is_unbounded_simple_repeat(*right_lo, *right_hi, *right_greedy)
-        && compatible_edge_repeat_bounds(*left_lo, *right_lo)
+        && *right_lo == 0
         && *middle_lo == 0
         && *middle_hi != 0
         && left_inner.as_ref() == right_inner.as_ref()
 }
 
+/// E.g. `\w+\.?\w*` → `\w+(?:\.{1}\w*)?`
 fn build_concat_repeat_triplet(left: Expr, middle: Expr, right: Expr) -> (Expr, Expr) {
     let Expr::Repeat {
         child: left_inner,
@@ -264,11 +271,6 @@ fn build_concat_repeat_triplet(left: Expr, middle: Expr, right: Expr) -> (Expr, 
     else {
         unreachable!("check_concat_repeat_triplet guarantees middle is a Repeat");
     };
-    let right_lo = if let Expr::Repeat { lo, .. } = &right {
-        *lo
-    } else {
-        unreachable!("check_concat_repeat_triplet guarantees right is a Repeat");
-    };
 
     let mandatory_middle = Expr::Repeat {
         child: middle_inner,
@@ -277,47 +279,28 @@ fn build_concat_repeat_triplet(left: Expr, middle: Expr, right: Expr) -> (Expr, 
         greedy: middle_greedy,
     };
 
-    if left_lo < right_lo {
-        // The right repeat is the less permissive (higher lo) side — keep it as a mandatory
-        // suffix. Make the left repeat and middle optional as a prefix instead, so that the
-        // rewritten expression is no more permissive than the original.
-        // E.g. `\w*\.?\w+` → `(?:\w*\.{1})?\w+`
-        let left_repeat = Expr::Repeat {
-            child: left_inner,
-            lo: left_lo,
-            hi: usize::MAX,
-            greedy: true,
-        };
-        let head = Expr::Concat(vec![left_repeat, mandatory_middle]);
-        let optional_head = Expr::Repeat {
-            child: Box::new(head),
-            lo: 0,
-            hi: 1,
-            greedy: true,
-        };
-        (optional_head, right)
-    } else {
-        // The left repeat is the less permissive (higher or equal lo) side — keep it as a
-        // mandatory prefix. Make the middle and right repeat optional as a suffix.
-        // E.g. `\w+\.?\w+` → `\w+(?:\.{1}\w+)?`
-        // E.g. `\w+\.?\w*` → `\w+(?:\.{1}\w*)?`
-        let prefix = Expr::Repeat {
-            child: left_inner,
-            lo: left_lo,
-            hi: usize::MAX,
-            greedy: true,
-        };
-        let tail = Expr::Concat(vec![mandatory_middle, right]);
-        let optional_tail = Expr::Repeat {
-            child: Box::new(tail),
-            lo: 0,
-            hi: 1,
-            greedy: true,
-        };
-        (prefix, optional_tail)
-    }
+    let prefix = Expr::Repeat {
+        child: left_inner,
+        lo: left_lo,
+        hi: usize::MAX,
+        greedy: true,
+    };
+    let tail = Expr::Concat(vec![mandatory_middle, right]);
+    let optional_tail = Expr::Repeat {
+        child: Box::new(tail),
+        lo: 0,
+        hi: 1,
+        // A lazy middle is tried last, and so is the tail that begins with it.
+        greedy: middle_greedy,
+    };
+    (prefix, optional_tail)
 }
 
+/// Whether `child`, under a `+` or a `*`, is `X* (?:M X*)?`, whose repeat is
+/// `X* (?:M X*)*`.
+///
+/// Not where it begins with `X+`: each time round then needs an `X` first, so
+/// `(?:a+(?:ba*)?)+` does not match `abb` and `a+(?:ba*)*` does.
 fn check_repeated_concat(child: &Expr, outer_lo: usize) -> bool {
     if outer_lo != 0 && outer_lo != 1 {
         return false;
@@ -367,7 +350,7 @@ fn check_repeated_concat(child: &Expr, outer_lo: usize) -> bool {
 
     is_unbounded_simple_repeat(*prefix_lo, *prefix_hi, *prefix_greedy)
         && is_unbounded_simple_repeat(*right_lo, *right_hi, *right_greedy)
-        && compatible_edge_repeat_bounds(*prefix_lo, *right_lo)
+        && *prefix_lo == 0
         && prefix_inner.as_ref() == right_inner.as_ref()
 }
 
@@ -413,10 +396,6 @@ fn build_repeated_concat(child: Expr, outer_lo: usize) -> Expr {
 
 fn is_unbounded_simple_repeat(lo: usize, hi: usize, greedy: bool) -> bool {
     greedy && hi == usize::MAX && matches!(lo, 0 | 1)
-}
-
-fn compatible_edge_repeat_bounds(left_lo: usize, right_lo: usize) -> bool {
-    matches!((left_lo, right_lo), (0, 0) | (0, 1) | (1, 0) | (1, 1))
 }
 
 fn compose_repeat(child: Box<Expr>, result_kind: QuantifierKind) -> Expr {
@@ -639,8 +618,13 @@ mod tests {
     use super::vec;
     use super::Arc;
     use super::Box;
+    use super::Vec;
+    use crate::analyze::{analyze, AnalyzeContext};
+    use crate::compile::{compile, CompileOptions};
     use crate::parse::make_literal;
+    use crate::vm::run_default;
     use crate::Expr;
+    use alloc::format;
     use alloc::string::String;
 
     fn optimized_pattern(pattern: &str) -> String {
@@ -653,6 +637,13 @@ mod tests {
         let mut s = String::new();
         tree.expr.to_str(&mut s, 0);
         s
+    }
+
+    fn assert_optimize_leaves_alone(pattern: &str) {
+        let tree = Expr::parse_tree(pattern).unwrap();
+        let mut written = String::new();
+        tree.expr.to_str(&mut written, 0);
+        assert_eq!(optimized_pattern(pattern), written);
     }
 
     fn oniguruma_flags() -> u32 {
@@ -955,19 +946,18 @@ mod tests {
 
     #[test]
     fn ambiguous_concat_repeats_simplified_with_bounded_middle() {
-        // left=\w* (lo=0) < right=\w+ (lo=1): right is mandatory suffix, left+middle become optional prefix
         assert_eq!(
-            optimized_pattern(r"foo\w*\s{0,5}\w+"),
-            r"foo(?:\w*\s{1,5})?\w+"
+            optimized_pattern(r"foo\w*\s{0,5}\w*"),
+            r"foo\w*(?:\s{1,5}\w*)?"
         );
     }
 
     #[test]
     fn ambiguous_concat_repeats_simplified_with_nongreedy_middle() {
-        // left=\w* (lo=0) < right=\w+ (lo=1): same as above with non-greedy middle
+        // The middle is tried last, so the tail that begins with it is too.
         assert_eq!(
-            optimized_pattern(r"foo\w*\s{0,5}?\w+"),
-            r"foo(?:\w*\s{1,5}?)?\w+"
+            optimized_pattern(r"foo\w*\s{0,5}?\w*"),
+            r"foo\w*(?:\s{1,5}?\w*)??"
         );
     }
 
@@ -992,12 +982,88 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_concat_repeats_star_optional_plus_uses_suffix() {
-        // left=\w* (lo=0) < right=\w+ (lo=1): the more restrictive side becomes the mandatory
-        // suffix to avoid making the rewritten expression more permissive than the original.
-        // \w*\.?\w+ cannot match an empty string (requires at least one word char from \w+),
-        // so the rewritten form must also require at least one word char.
-        assert_eq!(optimized_pattern(r"\w*\.?\w+"), r"(?:\w*\.{1})?\w+");
+    fn ambiguous_concat_repeats_left_alone_when_the_right_must_match() {
+        // `\w+\.?\w+` needs two word characters, which `\w+(?:\.\w+)?` does not.
+        assert_optimize_leaves_alone(r"\w+\.?\w+");
+        assert_optimize_leaves_alone(r"\w*\.?\w+");
+        assert_optimize_leaves_alone(r"(?:\w+\.?\w+)+");
+    }
+
+    #[test]
+    fn ambiguous_concat_repeats_inside_plus_left_alone_when_the_left_must_match() {
+        // Only the inner triplet is rewritten.
+        assert_eq!(
+            optimized_pattern(r"(?:a+b?a*)+"),
+            optimized_pattern(r"(?:a+(?:b{1}a*)?)+")
+        );
+        assert_optimize_leaves_alone(r"(?:a+(?:ba*)?)+");
+    }
+
+    /// What the groups of `pattern` hold for each of `texts`.
+    fn groups(pattern: &str, with_optimize: bool, texts: &[String]) -> Vec<Option<Vec<usize>>> {
+        let mut tree = Expr::parse_tree(pattern).unwrap();
+        let explicit_capture_group_0 = with_optimize && optimize(&mut tree);
+        let context = AnalyzeContext {
+            explicit_capture_group_0,
+            ..Default::default()
+        };
+        let info = analyze(&tree, context).unwrap();
+        let prog = compile(&info, CompileOptions::default()).unwrap();
+        // What follows the groups counts the turns of a loop.
+        let saves = 2 * info.end_group();
+        let found = |text: &String| {
+            let mut found = run_default(&prog, text, 0).unwrap()?;
+            found.truncate(saves);
+            Some(found)
+        };
+        texts.iter().map(found).collect()
+    }
+
+    /// Every rewrite matches what was written does, groups included, over every
+    /// text of up to five characters.
+    #[test]
+    fn ambiguous_concat_repeats_match_as_written() {
+        let mut texts = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let to = texts.len();
+            for ix in from..to {
+                for c in ['a', 'b', '-'] {
+                    let text = format!("{}{c}", texts[ix]);
+                    texts.push(text);
+                }
+            }
+            from = to;
+        }
+        for (x, m) in [
+            ("a", "b"),
+            ("[ab]", "-"),
+            ("a", "(b)"),
+            ("(a)", "."),
+            (".", "(?:ab)"),
+        ] {
+            for quantifier in ["?", "*", "??"] {
+                for (left, right) in [("*", "*"), ("+", "*"), ("*", "+"), ("+", "+")] {
+                    let written = format!("{x}{left}{m}{quantifier}{x}{right}");
+                    let folded = format!("{x}{left}(?:{m}{x}{right})?");
+                    for pattern in [
+                        format!("^{written}$"),
+                        format!("({written})b"),
+                        format!("(?:{written})+(?!-)"),
+                        format!("-(?:{written})*b"),
+                        format!("(?:{folded})+$"),
+                    ] {
+                        let (rewritten, written) = (
+                            groups(&pattern, true, &texts),
+                            groups(&pattern, false, &texts),
+                        );
+                        for (ix, text) in texts.iter().enumerate() {
+                            assert_eq!(rewritten[ix], written[ix], "{pattern} on {text:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

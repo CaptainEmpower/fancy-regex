@@ -1186,3 +1186,13 @@ fn leftmost_longest_default_behavior_unchanged() {
     let re = RegexBuilder::new(r"(a|ab)c").build().unwrap();
     assert_eq!(re.find("xabc").unwrap().unwrap().as_str(), "abc");
 }
+
+#[test]
+fn repeats_around_an_optional_middle_both_have_to_match() {
+    assert!(!match_text(r"^\w+-?\w+$", "x"));
+    assert!(match_text(r"^\w+-?\w+$", "xy"));
+    assert!(match_text(r"^\w+-?\w+$", "x-y"));
+    assert!(!match_text(r"\S+.*\S+", "o"));
+    assert!(!match_text(r"a+a?a+", "a"));
+    assert!(!match_text(r"^(?:a+b?a*)+$", "abb"));
+}

@@ -423,6 +423,7 @@ fn info_to_tree_node<'a>(
         Expr::Backref {
             group,
             casei: br_casei,
+            ..
         } => {
             let mut summary = if let Some(name) = group_names.get(group) {
                 format!("({})", name)
