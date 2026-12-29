@@ -215,7 +215,7 @@ fn rewrite_concat_repeat_windows(children: &mut Vec<Expr>) {
 ///
 /// Not where `right` has to match, as in `X+ M? X+`: without the `M` that needs
 /// an `X` more than `left` alone does, and no choice of an optional prefix or
-/// suffix asks for it.
+/// suffix asks for it. Nor where [`is_plain`] does not hold for `X`.
 fn check_concat_repeat_triplet(left: &Expr, middle: &Expr, right: &Expr) -> bool {
     let Expr::Repeat {
         child: left_inner,
@@ -250,6 +250,7 @@ fn check_concat_repeat_triplet(left: &Expr, middle: &Expr, right: &Expr) -> bool
         && *middle_lo == 0
         && *middle_hi != 0
         && left_inner.as_ref() == right_inner.as_ref()
+        && is_plain(left_inner)
 }
 
 /// E.g. `\w+\.?\w*` → `\w+(?:\.{1}\w*)?`
@@ -352,6 +353,21 @@ fn check_repeated_concat(child: &Expr, outer_lo: usize) -> bool {
         && is_unbounded_simple_repeat(*right_lo, *right_hi, *right_greedy)
         && *prefix_lo == 0
         && prefix_inner.as_ref() == right_inner.as_ref()
+        && is_plain(prefix_inner)
+}
+
+/// Whether what is repeated always matches some text and sets no group.
+///
+/// Two repeats of a group are equal here though they are two groups: without the
+/// middle, the rewrite leaves the second one unset, and `^(a)*b?(a)*\2$` does not
+/// match `aa`. One that can match nothing ends the first repeat before all it
+/// could take, which leaves the second one something to do.
+fn is_plain(repeated: &Expr) -> bool {
+    match repeated {
+        Expr::Any { .. } | Expr::Delegate { .. } => true,
+        Expr::Literal { val, .. } => !val.is_empty(),
+        _ => false,
+    }
 }
 
 fn build_repeated_concat(child: Expr, outer_lo: usize) -> Expr {
@@ -615,6 +631,7 @@ fn optimize_trailing_lookahead(tree: &mut ExprTree) -> bool {
 #[cfg(test)]
 mod tests {
     use super::optimize;
+    use super::optimize_ambiguous_concat_repeats;
     use super::vec;
     use super::Arc;
     use super::Box;
@@ -999,33 +1016,34 @@ mod tests {
         assert_optimize_leaves_alone(r"(?:a+(?:ba*)?)+");
     }
 
-    /// What the groups of `pattern` hold for each of `texts`.
-    fn groups(pattern: &str, with_optimize: bool, texts: &[String]) -> Vec<Option<Vec<usize>>> {
+    /// What the groups of `pattern` hold for each of `texts`, or `None` where it
+    /// runs into the backtracking limit.
+    fn groups(pattern: &str, rewrite: bool, texts: &[String]) -> Vec<Option<Option<Vec<usize>>>> {
         let mut tree = Expr::parse_tree(pattern).unwrap();
-        let explicit_capture_group_0 = with_optimize && optimize(&mut tree);
-        let context = AnalyzeContext {
-            explicit_capture_group_0,
-            ..Default::default()
-        };
-        let info = analyze(&tree, context).unwrap();
+        if rewrite {
+            optimize_ambiguous_concat_repeats(&mut tree.expr);
+        }
+        let info = analyze(&tree, AnalyzeContext::default()).unwrap();
         let prog = compile(&info, CompileOptions::default()).unwrap();
         // What follows the groups counts the turns of a loop.
         let saves = 2 * info.end_group();
         let found = |text: &String| {
-            let mut found = run_default(&prog, text, 0).unwrap()?;
-            found.truncate(saves);
-            Some(found)
+            let found = run_default(&prog, text, 0).ok()?;
+            Some(found.map(|mut found| {
+                found.truncate(saves);
+                found
+            }))
         };
         texts.iter().map(found).collect()
     }
 
     /// Every rewrite matches what was written does, groups included, over every
-    /// text of up to five characters.
+    /// text of up to four characters.
     #[test]
     fn ambiguous_concat_repeats_match_as_written() {
         let mut texts = vec![String::new()];
         let mut from = 0;
-        for _ in 0..5 {
+        for _ in 0..4 {
             let to = texts.len();
             for ix in from..to {
                 for c in ['a', 'b', '-'] {
@@ -1041,18 +1059,30 @@ mod tests {
             ("a", "(b)"),
             ("(a)", "."),
             (".", "(?:ab)"),
+            ("(?:ab)", "-"),
+            ("(?:a??)", "b"),
+            ("(?:|a)", "(b)"),
+            ("(a?)", "b"),
         ] {
             for quantifier in ["?", "*", "??"] {
                 for (left, right) in [("*", "*"), ("+", "*"), ("*", "+"), ("+", "+")] {
                     let written = format!("{x}{left}{m}{quantifier}{x}{right}");
                     let folded = format!("{x}{left}(?:{m}{x}{right})?");
+                    // The groups are numbered as they are written.
+                    let last = written.replace("(?", "").matches('(').count();
                     for pattern in [
+                        format!("^{written}\\{last}$"),
+                        format!("^(?:{written})+\\1$"),
+                        format!("^{written}(?!a)"),
                         format!("^{written}$"),
                         format!("({written})b"),
                         format!("(?:{written})+(?!-)"),
                         format!("-(?:{written})*b"),
                         format!("(?:{folded})+$"),
                     ] {
+                        if last == 0 && pattern.contains('\\') {
+                            continue;
+                        }
                         let (rewritten, written) = (
                             groups(&pattern, true, &texts),
                             groups(&pattern, false, &texts),

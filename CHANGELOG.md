@@ -20,6 +20,7 @@ with the exception that 0.x versions can break between minor versions.
 ### Fixed
 - A case-insensitive backreference in non-Unicode mode failed on any text that was not entirely ASCII, even where only its ASCII letters differed in case (`éS` against `és`). It now folds the ASCII letters and compares everything else exactly.
 - `\w+\.?\w+` matched a single character, and `(?:a+b?a*)+` matched `abb`: the optimizer rewrote repeats around an optional middle into forms that match more. It now rewrites them only where the result is the same, and tries a lazy middle last as written.
+- `^(a)*b?(a)*\2$` did not match `aa`, and `^(?:a??)*b?(?:a??)*(?!a)` took the `b` of `aaab`: the same rewrite dropped the second of two repeated groups, and assumed that what is repeated cannot match nothing. It is now made only for a repeated character, class or literal.
 
 ## [0.19.2] - 2026-09-13
 ### Added

@@ -1196,3 +1196,10 @@ fn repeats_around_an_optional_middle_both_have_to_match() {
     assert!(!match_text(r"a+a?a+", "a"));
     assert!(!match_text(r"^(?:a+b?a*)+$", "abb"));
 }
+
+#[test]
+fn repeated_groups_around_an_optional_middle_are_both_set() {
+    assert!(match_text(r"^(\w)*-?(\w)*\2$", "xx"));
+    assert!(match_text(r"^(\w)+-?(\w)*\2$", "xyy"));
+    assert!(match_text(r"^(?:(a)*b?(a)*)+\1$", "baa"));
+}
