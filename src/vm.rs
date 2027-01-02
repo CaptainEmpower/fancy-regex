@@ -472,6 +472,8 @@ pub enum Insn {
     RepeatEpsilonGr {
         /// Minimum number of matches
         lo: usize,
+        /// Maximum number of matches, `usize::MAX` for no limit
+        hi: usize,
         /// The instruction after the repeat
         next: usize,
         /// The slot for keeping track of the number of repetitions
@@ -483,6 +485,8 @@ pub enum Insn {
     RepeatEpsilonNg {
         /// Minimum number of matches
         lo: usize,
+        /// Maximum number of matches, `usize::MAX` for no limit
+        hi: usize,
         /// The instruction after the repeat
         next: usize,
         /// The slot for keeping track of the number of repetitions
@@ -1350,12 +1354,16 @@ fn run_with<S: HaystackInput + ?Sized, T>(
                 }
                 Insn::RepeatEpsilonGr {
                     lo,
+                    hi,
                     next,
                     repeat,
                     check,
                 } => {
                     let repcount = state.get(repeat);
-                    if repcount > 0 && state.get(check) == ix {
+                    // `check` holds where the turn before this one began only once a turn past
+                    // `lo` has run since the repeat was entered; before that it may be left over
+                    // from an earlier entry.
+                    if repcount == hi || (repcount > lo && state.get(check) == ix) {
                         // zero-length match on repeat, then move to next instruction
                         pc = next;
                         continue;
@@ -1368,12 +1376,16 @@ fn run_with<S: HaystackInput + ?Sized, T>(
                 }
                 Insn::RepeatEpsilonNg {
                     lo,
+                    hi,
                     next,
                     repeat,
                     check,
                 } => {
                     let repcount = state.get(repeat);
-                    if repcount > 0 && state.get(check) == ix {
+                    // `check` holds where the turn before this one began only once a turn past
+                    // `lo` has run since the repeat was entered; before that it may be left over
+                    // from an earlier entry.
+                    if repcount == hi || (repcount > lo && state.get(check) == ix) {
                         // zero-length match on repeat, then move to next instruction
                         pc = next;
                         continue;

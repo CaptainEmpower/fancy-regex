@@ -33,6 +33,17 @@ use core::mem;
 /// Rewrite the expression tree to help the VM compile an efficient program.
 /// Returns a boolean to say whether the new tree explicitly contains capture group 0.
 pub fn optimize(tree: &mut ExprTree) -> bool {
+    optimize_with(tree, false)
+}
+
+/// [`optimize`], leaving alone, when `empty_turn_ends_repeat` is set, every nested repeat
+/// whose inner body can match nothing. Each loop then ends at an empty turn of its own:
+///
+/// - a repeated capture group is not folded: `([^a]*)+` into `([^a]*)`, or `([^a]*)*` into
+///   `([^a]*)?`, drops the empty last turn whose text the group holds;
+/// - nor are two bare repeats: `(?:(?:a|)+)+` is not `(?:a|)+`;
+/// - nor is a folded `*` downgraded to `?` around such a body.
+pub fn optimize_with(tree: &mut ExprTree, empty_turn_ends_repeat: bool) -> bool {
     // self recursion prevents us from moving the trailing lookahead out of group 0
     let requires_capture_group_fixup = if !tree.self_recursive {
         // KeepOut (\K) optimization is tried first; it also handles a trailing positive
@@ -48,7 +59,7 @@ pub fn optimize(tree: &mut ExprTree) -> bool {
     };
 
     let has_backrefs = !tree.backrefs.is_empty();
-    optimize_nested_repeats(&mut tree.expr, has_backrefs);
+    optimize_nested_repeats(&mut tree.expr, has_backrefs, empty_turn_ends_repeat);
     optimize_ambiguous_concat_repeats(&mut tree.expr);
 
     requires_capture_group_fixup
@@ -61,9 +72,9 @@ pub fn optimize(tree: &mut ExprTree) -> bool {
 /// - if backreferences are used, the optimization is not valid.
 /// - if the outer group is optional, the capture group can be skipped entirely,
 ///   so we need to preserve that behavior.
-fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
+fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool, empty_turn_ends_repeat: bool) {
     for child in expr.children_iter_mut() {
-        optimize_nested_repeats(child, has_backrefs);
+        optimize_nested_repeats(child, has_backrefs, empty_turn_ends_repeat);
     }
 
     let replacement = if let Expr::Repeat {
@@ -82,8 +93,11 @@ fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
         {
             // the outer repeat's child is itself a bare Repeat (no
             // capture group involved). Folding the two quantifiers together is
-            // always safe.
-            if let Some(result_kind) = can_simplify(
+            // safe, unless an empty turn ends a repeat: each loop then stops at a
+            // turn of its own that takes nothing, and one loop stops elsewhere.
+            if empty_turn_ends_repeat && can_match_empty(inner_child.as_ref()) {
+                None
+            } else if let Some(result_kind) = can_simplify(
                 *outer_lo,
                 *outer_hi,
                 *outer_greedy,
@@ -91,8 +105,12 @@ fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
                 *inner_hi,
                 *inner_greedy,
             ) {
-                let result_kind =
-                    downgrade_to_optional(result_kind, has_backrefs, inner_child.as_ref());
+                let result_kind = downgrade_to_optional(
+                    result_kind,
+                    has_backrefs,
+                    inner_child.as_ref(),
+                    empty_turn_ends_repeat,
+                );
                 Some(compose_repeat(
                     Box::new(inner_child.as_ref().clone()),
                     result_kind,
@@ -101,7 +119,10 @@ fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
                 None
             }
         } else if let Expr::Group(group) = child.as_mut() {
-            if let Expr::Repeat {
+            if empty_turn_ends_repeat && can_match_empty(group.as_ref()) {
+                // The last turn of the outer repeat may take nothing and leave the group empty.
+                None
+            } else if let Expr::Repeat {
                 child: inner_child,
                 lo: inner_lo,
                 hi: inner_hi,
@@ -137,8 +158,12 @@ fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
                         *inner_hi,
                         *inner_greedy,
                     ) {
-                        let result_kind =
-                            downgrade_to_optional(result_kind, has_backrefs, inner_child.as_ref());
+                        let result_kind = downgrade_to_optional(
+                            result_kind,
+                            has_backrefs,
+                            inner_child.as_ref(),
+                            empty_turn_ends_repeat,
+                        );
                         Some(Expr::Group(Arc::new(compose_repeat(
                             Box::new(inner_child.as_ref().clone()),
                             result_kind,
@@ -427,15 +452,35 @@ fn compose_repeat(child: Box<Expr>, result_kind: QuantifierKind) -> Expr {
 /// Checks whether `(expr)*` is equivalent to `(expr)?`, i.e. whether the language
 /// of `expr` is closed under concatenation (L(expr)·L(expr) ⊆ L(expr)).
 ///
-/// This is true for unbounded repeats (`X+` and `X*`) and `Empty`, but not for
+/// This is true for greedy unbounded repeats (`X+` and `X*`) and `Empty`, but not for
 /// bounded repeats like `X?` (where two iterations can match `X{2}` which a single
-/// iteration cannot) or for simple atoms like a `Literal`.
+/// iteration cannot) or for simple atoms like a `Literal`. A lazy one takes as little as it
+/// can each turn, so the loop around it is what takes more: `(b+?)*` matches `bb` in `bb`
+/// where `(b+?)?` matches `b`.
 fn is_self_absorbing(expr: &Expr) -> bool {
     match expr {
-        Expr::Repeat { hi, .. } => *hi == usize::MAX,
+        Expr::Repeat { hi, greedy, .. } => *hi == usize::MAX && *greedy,
         Expr::Group(inner) => is_self_absorbing(inner.as_ref()),
         Expr::Empty => true,
         _ => false,
+    }
+}
+
+/// Whether `expr` may match the empty string. Errs towards `true` for anything it does not
+/// look into, so a caller that skips a rewrite on `true` stays safe.
+fn can_match_empty(expr: &Expr) -> bool {
+    match expr {
+        Expr::Any { .. }
+        | Expr::GeneralNewline { .. }
+        | Expr::Literal { .. }
+        | Expr::LiteralBytes { .. }
+        | Expr::Delegate { .. } => false,
+        Expr::Concat(children) => children.iter().all(can_match_empty),
+        Expr::Alt(children) => children.iter().any(can_match_empty),
+        Expr::Group(inner) => can_match_empty(inner.as_ref()),
+        Expr::AtomicGroup(inner) => can_match_empty(inner.as_ref()),
+        Expr::Repeat { child, lo, .. } => *lo == 0 || can_match_empty(child.as_ref()),
+        _ => true,
     }
 }
 
@@ -443,12 +488,19 @@ fn is_self_absorbing(expr: &Expr) -> bool {
 /// to `Optional` if the inner child is self-absorbing (its language is closed under
 /// concatenation). This produces a more efficient VM program because `?` creates a
 /// single backtrack point instead of a loop, and the match result is unchanged.
+///
+/// With `empty_turn_ends_repeat`, a child that can match nothing keeps its `ZeroOrMore`: the
+/// loop's last turn may be an empty one, and a group in the child holds its empty text.
 fn downgrade_to_optional(
     result_kind: QuantifierKind,
     has_backrefs: bool,
     inner_child: &Expr,
+    empty_turn_ends_repeat: bool,
 ) -> QuantifierKind {
-    if !has_backrefs && result_kind == QuantifierKind::ZeroOrMore && is_self_absorbing(inner_child)
+    if !has_backrefs
+        && result_kind == QuantifierKind::ZeroOrMore
+        && is_self_absorbing(inner_child)
+        && !(empty_turn_ends_repeat && can_match_empty(inner_child))
     {
         QuantifierKind::Optional
     } else {
@@ -865,6 +917,42 @@ mod tests {
     #[test]
     fn capture_group_preserved_when_nested_repeat_simplified() {
         assert_eq!(optimized_pattern(r"(x+){1,}"), "(x+)");
+    }
+
+    #[test]
+    fn lazy_repeat_in_a_loop_not_downgraded() {
+        // A lazy turn takes as little as it can, so the loop takes the rest:
+        // `(x+?)*` matches `xx` in `xx`, where `(x+?)?` matches `x`.
+        assert_eq!(optimized_pattern(r"(x+?)*"), "(x+?)*");
+        assert_eq!(optimized_pattern(r"(?:x+?)*"), "(?:x+?)*");
+    }
+
+    fn optimized_keeping_empty_turns(pattern: &str) -> String {
+        let mut tree = Expr::parse_tree(pattern).unwrap();
+        super::optimize_with(&mut tree, true);
+        let mut s = String::new();
+        tree.expr.to_str(&mut s, 0);
+        s
+    }
+
+    #[test]
+    fn empty_turn_ends_repeat_keeps_a_group_that_can_match_nothing() {
+        assert_eq!(optimized_keeping_empty_turns(r"(x*)+"), "(x*)+");
+        assert_eq!(optimized_keeping_empty_turns(r"(x*)*"), "(x*)*");
+        assert_eq!(optimized_keeping_empty_turns(r"(?:(x*)*)*"), "(?:(x*)*)*");
+        assert_eq!(
+            optimized_keeping_empty_turns(r"(?:(?:x|)*)+"),
+            "(?:(?:x|)*)+"
+        );
+        // Nor two bare repeats whose body can match nothing, which fold without the option.
+        assert_ne!(optimized_pattern(r"(?:(?:x|)+)+"), r"(?:(?:x|)+)+");
+        assert_eq!(
+            optimized_keeping_empty_turns(r"(?:(?:x|)+)+"),
+            r"(?:(?:x|)+)+"
+        );
+        // A body that always takes a character folds as before.
+        assert_eq!(optimized_keeping_empty_turns(r"(x+){1,}"), "(x+)");
+        assert_eq!(optimized_keeping_empty_turns(r"(?:x+)+"), "x+");
     }
 
     #[test]

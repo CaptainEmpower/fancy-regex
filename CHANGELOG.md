@@ -12,6 +12,7 @@ with the exception that 0.x versions can break between minor versions.
 - Add `RegexOptionsBuilder::build_delegate_prefilter` to disable building the prefilter
 - Add `RegexOptionsBuilder::start_bytes` that returns the first bytes that can match a pattern so you can build your own prefilter
 - Add `RegexOptionsBuilder::required_bytes` that returns the required bytes for a pattern to match
+- Add `RegexOptionsBuilder::empty_turn_ends_repeat` / `RegexBuilder::empty_turn_ends_repeat`: a repeat whose body can match nothing ends at the first turn that takes no character, with a group in the body holding the empty text, as Python's `re`, Perl and PCRE do. `([^a]*)+` against `b` leaves the group empty, and `(?:a||b)+` matches `a` of `ab`. Off by default, since it sends those patterns to the VM.
 - Add `RegexOptionsBuilder::max_prog_size` / `RegexBuilder::max_prog_size` to cap the number of VM instructions emitted while compiling. Subroutine calls are inlined at compile time, so a self- or mutually-recursive pattern can expand without bound even while the recursion-depth cap is respected; this bounds the emitted instruction vector instead. Exceeding the cap returns `CompileError::PatternTooComplex`. Disabled by default.
 
 ### Changed
@@ -20,6 +21,8 @@ with the exception that 0.x versions can break between minor versions.
 ### Fixed
 - A case-insensitive backreference in non-Unicode mode failed on any text that was not entirely ASCII, even where only its ASCII letters differed in case (`éS` against `és`). It now folds the ASCII letters and compares everything else exactly.
 - `\w+\.?\w+` matched a single character, and `(?:a+b?a*)+` matched `abb`: the optimizer rewrote repeats around an optional middle into forms that match more. It now rewrites them only where the result is the same, and tries a lazy middle last as written.
+- `(b+?)*` matched `b` of `bb`: the optimizer took a lazy repeat in a loop for one that takes all it can, and made the loop optional. It now does so for a greedy one only.
+- A repeat with a minimum of two or more turns, entered again inside another repeat, read where its previous entry's last turn began and could stop at once: `(?:(a|\b){2,}){2,}` matched the empty string of `ac` instead of `a`.
 - `^(a)*b?(a)*\2$` did not match `aa`, and `^(?:a??)*b?(?:a??)*(?!a)` took the `b` of `aaab`: the same rewrite dropped the second of two repeated groups, and assumed that what is repeated cannot match nothing. It is now made only for a repeated character, class or literal.
 
 ## [0.19.2] - 2026-09-13
