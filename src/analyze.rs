@@ -926,6 +926,10 @@ pub struct AnalyzeContext {
     pub allow_input_assertion_overrides: bool,
     /// When true, a repeat whose body can match nothing runs on the VM, which ends the repeat at
     /// the first turn that takes no character.
+    ///
+    /// An unbounded repeat then ends there whatever the compiler is told; a bounded one needs
+    /// [`CompileOptions::empty_turn_ends_repeat`](crate::internal::CompileOptions) too. Set
+    /// both, as `Regex::new` does, or neither.
     pub empty_turn_ends_repeat: bool,
     /// When true, leftmost-longest match semantics are enabled.
     #[cfg(feature = "leftmost_longest")]

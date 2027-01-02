@@ -36,9 +36,13 @@ pub fn optimize(tree: &mut ExprTree) -> bool {
     optimize_with(tree, false)
 }
 
-/// [`optimize`], keeping a repeated capture group whose body can match nothing as it is when
-/// `empty_turn_ends_repeat` is set: folding `([^a]*)+` into `([^a]*)`, or `([^a]*)*` into
-/// `([^a]*)?`, drops the empty last turn whose text the group holds once the repeat stops there.
+/// [`optimize`], leaving alone, when `empty_turn_ends_repeat` is set, every nested repeat
+/// whose inner body can match nothing. Each loop then ends at an empty turn of its own:
+///
+/// - a repeated capture group is not folded: `([^a]*)+` into `([^a]*)`, or `([^a]*)*` into
+///   `([^a]*)?`, drops the empty last turn whose text the group holds;
+/// - nor are two bare repeats: `(?:(?:a|)+)+` is not `(?:a|)+`;
+/// - nor is a folded `*` downgraded to `?` around such a body.
 pub fn optimize_with(tree: &mut ExprTree, empty_turn_ends_repeat: bool) -> bool {
     // self recursion prevents us from moving the trailing lookahead out of group 0
     let requires_capture_group_fixup = if !tree.self_recursive {
@@ -939,6 +943,12 @@ mod tests {
         assert_eq!(
             optimized_keeping_empty_turns(r"(?:(?:x|)*)+"),
             "(?:(?:x|)*)+"
+        );
+        // Nor two bare repeats whose body can match nothing, which fold without the option.
+        assert_ne!(optimized_pattern(r"(?:(?:x|)+)+"), r"(?:(?:x|)+)+");
+        assert_eq!(
+            optimized_keeping_empty_turns(r"(?:(?:x|)+)+"),
+            r"(?:(?:x|)+)+"
         );
         // A body that always takes a character folds as before.
         assert_eq!(optimized_keeping_empty_turns(r"(x+){1,}"), "(x+)");

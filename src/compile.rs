@@ -1316,6 +1316,10 @@ pub struct CompileOptions {
     /// Whether a bounded repeat whose body can match nothing ends at the first turn that takes
     /// no character, as an unbounded one always does (see
     /// [`RegexOptionsBuilder::empty_turn_ends_repeat`](crate::RegexOptionsBuilder::empty_turn_ends_repeat)).
+    ///
+    /// This only chooses the instruction. An easy repeat is delegated unless analysis made it
+    /// hard, which [`AnalyzeContext::empty_turn_ends_repeat`](crate::internal::AnalyzeContext)
+    /// does: set both, as `Regex::new` does, or neither.
     pub empty_turn_ends_repeat: bool,
 }
 
