@@ -70,7 +70,7 @@ mod vm;
 use crate::analyze::can_compile_as_anchored;
 use crate::analyze::{analyze, AnalyzeContext};
 use crate::compile::{compile, CompileOptions};
-use crate::optimize::optimize;
+use crate::optimize::optimize_with;
 use crate::parse::{ExprTree, NamedGroups, Parser};
 use crate::parse_flags::*;
 #[cfg(feature = "leftmost_longest")]
@@ -548,6 +548,8 @@ struct RegexOptions {
     /// the set only ever searches them anchored at candidate positions, where
     /// a prefilter is never consulted, so building one wastes time and memory.
     delegate_prefilter: bool,
+    /// See [`RegexOptionsBuilder::empty_turn_ends_repeat`].
+    empty_turn_ends_repeat: bool,
     #[cfg(feature = "leftmost_longest")]
     leftmost_longest: bool,
 }
@@ -577,7 +579,8 @@ impl fmt::Debug for RegexOptions {
                 &self.hard_regex_runtime_options,
             )
             .field("seek_filter", &seek_filter_desc)
-            .field("delegate_prefilter", &self.delegate_prefilter);
+            .field("delegate_prefilter", &self.delegate_prefilter)
+            .field("empty_turn_ends_repeat", &self.empty_turn_ends_repeat);
         #[cfg(feature = "leftmost_longest")]
         debug.field("leftmost_longest", &self.leftmost_longest);
         debug.finish()
@@ -597,6 +600,7 @@ impl Default for RegexOptions {
             bytes_mode: BytesMode::default(),
             seek_filter: None, // when we are ready to enable seek by default, use: `Some(seek_pattern_is_useful)`
             delegate_prefilter: true,
+            empty_turn_ends_repeat: false,
             #[cfg(feature = "leftmost_longest")]
             leftmost_longest: false,
         }
@@ -1052,6 +1056,43 @@ impl RegexOptionsBuilder {
         self
     }
 
+    /// End a repeat at the first turn of its body that matches nothing, the way Python's `re`,
+    /// Perl and PCRE do.
+    ///
+    /// A repeat whose body can match the empty string is answered by the delegate by default,
+    /// and the delegate passes over a turn that takes no character: a group in the body keeps
+    /// the text of the turn before it, and another way through the body may still be tried at
+    /// the same position, which can make the match end later. With this option such a repeat
+    /// runs on the VM, which stops repeating at the empty turn, with the group holding the empty
+    /// text. That covers `*`, `+` and `{n,}`, and a bounded `{n,m}` where `m` is at least `n + 2`:
+    /// with fewer, the last turn ends the repeat either way. The optimizer then also leaves
+    /// alone the nested repeats it would fold together, since each loop stops at its own empty
+    /// turn.
+    ///
+    /// This makes those patterns hard, so they no longer run in linear time: a pattern such as
+    /// `((?:[^a]|[ab]|)+?)+?a` backtracks exponentially, as it does in Python, and can reach the
+    /// [backtrack limit](Self::backtrack_limit).
+    ///
+    /// Default is `false`.
+    ///
+    /// ```rust
+    /// use fancy_regex::RegexBuilder;
+    ///
+    /// let pattern = "([^a]*)+";
+    /// let default = RegexBuilder::new(pattern).build().unwrap();
+    /// let group = default.captures("b").unwrap().unwrap().get(1).unwrap();
+    /// assert_eq!(group.as_str(), "b");
+    ///
+    /// let python = RegexBuilder::new(pattern).empty_turn_ends_repeat(true).build().unwrap();
+    /// let captures = python.captures("b").unwrap().unwrap();
+    /// assert_eq!(captures.get(0).unwrap().as_str(), "b");
+    /// assert_eq!(captures.get(1).unwrap().range(), 1..1);
+    /// ```
+    pub fn empty_turn_ends_repeat(&mut self, yes: bool) -> &mut Self {
+        self.options.empty_turn_ends_repeat = yes;
+        self
+    }
+
     /// Computes the bytes a match of `pattern` can start with, without compiling it.
     /// The possible return values are:
     ///
@@ -1197,6 +1238,12 @@ impl RegexBuilder {
         self
     }
 
+    /// See [`RegexOptionsBuilder::empty_turn_ends_repeat`]
+    pub fn empty_turn_ends_repeat(&mut self, yes: bool) -> &mut Self {
+        self.options.empty_turn_ends_repeat(yes);
+        self
+    }
+
     /// See [`RegexOptionsBuilder::leftmost_longest`]
     #[cfg(feature = "leftmost_longest")]
     pub fn leftmost_longest(&mut self, yes: bool) -> &mut Self {
@@ -1289,7 +1336,7 @@ impl Regex {
         } else {
             // try to optimize the expression tree so that a hard pattern could become easy
             // with a fixup of the capture groups
-            optimize(&mut tree)
+            optimize_with(&mut tree, options.empty_turn_ends_repeat)
         };
         let info = analyze(
             &tree,
@@ -1298,6 +1345,7 @@ impl Regex {
                 find_not_empty,
                 disallow_empty_match_at_eof_after_newline,
                 allow_input_assertion_overrides,
+                empty_turn_ends_repeat: options.empty_turn_ends_repeat,
                 #[cfg(feature = "leftmost_longest")]
                 leftmost_longest,
             },
@@ -1372,6 +1420,7 @@ impl Regex {
                 delegate_size_limit: options.delegate_size_limit,
                 delegate_dfa_size_limit: options.delegate_dfa_size_limit,
                 max_prog_size: options.max_prog_size,
+                empty_turn_ends_repeat: options.empty_turn_ends_repeat,
             },
         )?;
         Ok(Regex {
@@ -3085,7 +3134,7 @@ pub fn detect_possible_backref(re: &str) -> bool {
 pub mod internal {
     pub use crate::analyze::{analyze, can_compile_as_anchored, AnalyzeContext, Info};
     pub use crate::compile::{compile, CompileOptions};
-    pub use crate::optimize::optimize;
+    pub use crate::optimize::{optimize, optimize_with};
     pub use crate::parse_flags::{
         FLAG_CASEI, FLAG_CRLF, FLAG_DOTNL, FLAG_IGNORE_NUMBERED_GROUPS_WHEN_NAMED_GROUPS_EXIST,
         FLAG_IGNORE_SPACE, FLAG_MULTI, FLAG_ONIGURUMA_MODE, FLAG_UNICODE,

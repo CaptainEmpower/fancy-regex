@@ -157,6 +157,9 @@ struct Analyzer<'a> {
     /// When true, assertions with runtime input suppression overrides are promoted to hard
     /// so they run on the VM.
     allow_input_assertion_overrides: bool,
+    /// When true, a repeat whose body can match nothing is promoted to hard, so the VM ends the
+    /// repeat at the first turn that takes no character.
+    empty_turn_ends_repeat: bool,
     /// When true, leftmost-longest match semantics are enabled.
     #[cfg(feature = "leftmost_longest")]
     leftmost_longest: bool,
@@ -353,7 +356,15 @@ impl<'a> Analyzer<'a> {
                     child_info.max_size.saturating_mul(hi)
                 };
                 const_size = child_info.const_size && lo == hi;
-                hard = child_info.hard;
+                // The delegate passes over a turn of the body that takes no character, so the
+                // group keeps the text of the turn before it and another way through the body is
+                // still tried. The VM's epsilon repeat ends there, the way Python's `re` does.
+                // A bounded repeat has room for such a turn when two or more may follow the
+                // required ones.
+                hard = child_info.hard
+                    || (self.empty_turn_ends_repeat
+                        && child_info.min_size == 0
+                        && (hi == usize::MAX || hi - lo >= 2));
                 children.push(child_info);
             }
             Expr::Delegate { .. } => {
@@ -913,6 +924,9 @@ pub struct AnalyzeContext {
     /// When true, treat assertions that support runtime input suppression overrides (`\A`, `\z`)
     /// as hard so that they execute on the VM.
     pub allow_input_assertion_overrides: bool,
+    /// When true, a repeat whose body can match nothing runs on the VM, which ends the repeat at
+    /// the first turn that takes no character.
+    pub empty_turn_ends_repeat: bool,
     /// When true, leftmost-longest match semantics are enabled.
     #[cfg(feature = "leftmost_longest")]
     pub leftmost_longest: bool,
@@ -924,6 +938,7 @@ pub fn analyze<'a>(tree: &'a ExprTree, ctx: AnalyzeContext) -> Result<Info<'a>> 
     let find_not_empty = ctx.find_not_empty;
     let disallow_empty_match_at_eof_after_newline = ctx.disallow_empty_match_at_eof_after_newline;
     let allow_input_assertion_overrides = ctx.allow_input_assertion_overrides;
+    let empty_turn_ends_repeat = ctx.empty_turn_ends_repeat;
     #[cfg(feature = "leftmost_longest")]
     let leftmost_longest = ctx.leftmost_longest;
 
@@ -960,6 +975,7 @@ pub fn analyze<'a>(tree: &'a ExprTree, ctx: AnalyzeContext) -> Result<Info<'a>> 
         find_not_empty,
         disallow_empty_match_at_eof_after_newline,
         allow_input_assertion_overrides,
+        empty_turn_ends_repeat,
         #[cfg(feature = "leftmost_longest")]
         leftmost_longest,
         in_lookaround: false,

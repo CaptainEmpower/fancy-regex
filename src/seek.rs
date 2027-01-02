@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use crate::analyze::{analyze, AnalyzeContext};
     use crate::compile::populate_group_info_map;
-    use crate::optimize;
+    use crate::optimize::optimize;
     use crate::ExprTree;
     use crate::Regex;
     use alloc::string::ToString;

@@ -515,6 +515,7 @@ impl<'a> Compiler<'a> {
         let loop_pc = self.b.pc();
         self.b.add(Insn::RepeatEpsilonGr {
             lo: 0,
+            hi: usize::MAX,
             next: usize::MAX,
             repeat,
             check,
@@ -602,7 +603,11 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let hard = hard | info.hard;
-        if hi == usize::MAX && child.min_size == 0 {
+        // A bounded repeat has room for an empty turn after its `lo` required ones only when
+        // at least two more may follow: the last one ends the repeat either way.
+        let empty_turn_can_end =
+            self.options.empty_turn_ends_repeat && hi != usize::MAX && hi - lo >= 2;
+        if child.min_size == 0 && (hi == usize::MAX || empty_turn_can_end) {
             // Use RepeatEpsilon instructions to prevent empty repeat
             let repeat = self.b.newsave();
             let check = self.b.newsave();
@@ -611,6 +616,7 @@ impl<'a> Compiler<'a> {
             if greedy {
                 self.b.add(Insn::RepeatEpsilonGr {
                     lo,
+                    hi,
                     next: usize::MAX,
                     repeat,
                     check,
@@ -618,6 +624,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.b.add(Insn::RepeatEpsilonNg {
                     lo,
+                    hi,
                     next: usize::MAX,
                     repeat,
                     check,
@@ -1306,6 +1313,10 @@ pub struct CompileOptions {
     /// recursion-depth cap is respected; this bounds the emitted instruction
     /// vector instead. `None` disables the check.
     pub max_prog_size: Option<usize>,
+    /// Whether a bounded repeat whose body can match nothing ends at the first turn that takes
+    /// no character, as an unbounded one always does (see
+    /// [`RegexOptionsBuilder::empty_turn_ends_repeat`](crate::RegexOptionsBuilder::empty_turn_ends_repeat)).
+    pub empty_turn_ends_repeat: bool,
 }
 
 impl core::fmt::Debug for CompileOptions {
@@ -1332,6 +1343,7 @@ impl core::fmt::Debug for CompileOptions {
             .field("delegate_size_limit", &self.delegate_size_limit)
             .field("delegate_dfa_size_limit", &self.delegate_dfa_size_limit)
             .field("max_prog_size", &self.max_prog_size)
+            .field("empty_turn_ends_repeat", &self.empty_turn_ends_repeat)
             .finish()
     }
 }
@@ -1348,6 +1360,7 @@ impl Default for CompileOptions {
             delegate_size_limit: None,
             delegate_dfa_size_limit: None,
             max_prog_size: None,
+            empty_turn_ends_repeat: false,
         }
     }
 }
@@ -2029,6 +2042,7 @@ mod tests {
             prog[8],
             RepeatEpsilonGr {
                 lo: 0,
+                hi: usize::MAX,
                 next: 18,
                 repeat: 4,
                 check: 5
